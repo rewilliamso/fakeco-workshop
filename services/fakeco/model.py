@@ -2,7 +2,9 @@
 
 create() takes and returns the shape of the Anthropic Messages API, so a real provider can be put behind the same call later. What the scripted model
 "decides" comes from agents/policies.py; this module simulates the rest of a model call: token counts, latency, the context window, HTTP 429 with a
-retry, and a call that hangs. The only span it makes is the HTTP request to the provider, as an HTTP client library would.
+retry, and a call that hangs. Each call is a `chat <model>` span of the GenAI semantic conventions, as an instrumented provider SDK would make it: the
+request and response model, the token usage, the finish reason, and error.type when it fails. Under it is the HTTP request to the provider, as an
+HTTP client library would make it.
 """
 import asyncio, json, math, os, random, secrets
 
@@ -12,6 +14,9 @@ from . import config, faults, telemetry
 
 OVERHEAD_TOKENS = {"Concierge": 960}   # the tool definitions and framing of a request; the specialists have fewer tools
 SIMULATED = {"app.model.simulated": True}
+PROVIDER_HOST = "api.anthropic.com"
+# what the HTTP span takes of a call's attributes: gen_ai.conversation.id stays on the agent, model and tool spans (SPEC.md)
+CUSTOMER_ATTRIBUTES = ("app.customer.id", "app.customer.name")
 _ALPHABET = "ABCDEFGHJKMNPQRSTVWXYZabcdefghjkmnpqrstvwxyz0123456789"
 # How much slower than Haiku a model family is, on every part of a call (prompt, reasoning, output), by the first family named in the model id.
 # Roughly the ratio of output speeds on the provider: Haiku about 120 tokens/s, Sonnet about 70, Opus about 40. An unknown model counts as Haiku.
@@ -61,37 +66,61 @@ def parts(messages):
     return out
 
 
-async def _post(status, seconds, error=None):
-    """One HTTP request to the provider, as a span. Nothing is sent."""
+async def _post(status, seconds, error=None, attrs=None):
+    """One HTTP request to the provider, as a span. Nothing is sent. attrs: the customer the request is for."""
     with telemetry.tracer().start_as_current_span("POST", kind=SpanKind.CLIENT, attributes={
-            "http.request.method": "POST", "server.address": "api.anthropic.com", "url.path": "/v1/messages", "http.response.status_code": status, **SIMULATED}) as sp:
+            **(attrs or {}), "http.request.method": "POST", "server.address": PROVIDER_HOST, "url.path": "/v1/messages", "http.response.status_code": status,
+            **SIMULATED}) as sp:
         await asyncio.sleep(seconds * speed())
         if error:
             telemetry.fail(sp, str(status), error)
 
 
-async def create(agent, system, messages, tools, decide, *, stall=False):
-    """One model call. `decide(system, messages, tools)` returns the content blocks of the answer.
-    stall: the provider never answers (the caller gives up and cancels). Raises ModelError when the request is rejected."""
+async def create(agent, system, messages, tools, decide, *, stall=False, attrs=None):
+    """One model call, as a chat span. `decide(system, messages, tools)` returns the content blocks of the answer.
+    stall: the provider never answers (the caller gives up and cancels). attrs: what is known about the call (the conversation, the customer, the
+    prompt version), for its span. Raises ModelError when the request is rejected."""
+    name, attrs = config.model_for(agent), attrs or {}
+    with telemetry.tracer().start_as_current_span(f"chat {name}", kind=SpanKind.CLIENT, attributes={
+            **attrs, "gen_ai.operation.name": "chat", "gen_ai.provider.name": config.PROVIDER, "gen_ai.request.model": name, "gen_ai.agent.name": agent,
+            "server.address": PROVIDER_HOST, "server.port": 443, **SIMULATED}, record_exception=False, set_status_on_exception=False) as sp:
+        try:
+            reply = await _call(agent, name, system, messages, tools, decide, stall, {k: attrs[k] for k in CUSTOMER_ATTRIBUTES if k in attrs})
+        except ModelError as e:   # the provider rejected the request
+            telemetry.fail(sp, e.error_type, str(e))
+            raise
+        except asyncio.CancelledError:   # the caller stopped waiting
+            telemetry.fail(sp, "CancelledError", "the model call was cancelled before the provider answered")
+            raise
+        except Exception as e:
+            telemetry.fail(sp, type(e).__name__, str(e))
+            raise
+        usage = reply["usage"]
+        sp.set_attributes({"gen_ai.response.model": reply["model"], "gen_ai.response.id": reply["id"], "gen_ai.response.finish_reasons": [reply["stop_reason"]],
+                           "gen_ai.usage.input_tokens": usage["input_tokens"], "gen_ai.usage.output_tokens": usage["output_tokens"]})
+        return reply
+
+
+async def _call(agent, name, system, messages, tools, decide, stall, customer):
+    """The simulated provider: what it answers, and how long it takes. customer: the attributes of its HTTP spans."""
     in_tok = OVERHEAD_TOKENS.get(agent, 620) + max(1, len(jd(parts(messages))) // 4)
-    name = config.model_for(agent)
     if stall:
         await asyncio.Event().wait()
     if in_tok > config.CONTEXT_LIMIT_TOKENS:   # rejected before anything is generated
         message = f"prompt is too long: {in_tok} tokens > {config.CONTEXT_LIMIT_TOKENS} maximum"
-        await _post(400, random.uniform(.4, .9), message)
+        await _post(400, random.uniform(.4, .9), message, customer)
         raise ModelError("ContextWindowExceededError", message, 400)
     content = decide(system, messages, tools)
     out_tok = max(1, len(jd(content)) // 4)
     reason = "tool_use" if any(b["type"] == "tool_use" for b in content) else "end_turn"
     if await faults.hit("model_rate_limit"):
-        await _post(429, random.uniform(.06, .15), "provider rate limit (HTTP 429)")
+        await _post(429, random.uniform(.06, .15), "provider rate limit (HTTP 429)", customer)
         await asyncio.sleep(random.uniform(.5, 1.5) * speed())
     # latency as on a real provider, for Haiku: reading the prompt (about 1 s per 25k input tokens), reasoning over the tool results that just came
     # back (about 1.3 s each), then writing the answer (6 ms per output token); a slower model takes its MODEL_WEIGHTS times as long
     results = sum(1 for b in messages[-1]["content"] if b.get("type") == "tool_result") if isinstance(messages[-1]["content"], list) else 0
     noise, factor = math.exp(random.gauss(0, .22)), await faults.factor("model_slow") * weight(name)
     first = (.6 + in_tok / 25_000 + 1.3 * results) * noise * factor   # until the first token
-    await _post(200, first + 6 * out_tok / 1000 * noise * factor)
+    await _post(200, first + 6 * out_tok / 1000 * noise * factor, attrs=customer)
     return {"id": new_id("msg_"), "role": "assistant", "model": name, "content": content, "stop_reason": reason,
             "usage": {"input_tokens": in_tok, "output_tokens": out_tok}}
